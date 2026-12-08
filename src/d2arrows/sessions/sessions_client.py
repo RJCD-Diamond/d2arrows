@@ -167,4 +167,4 @@ class SessionsClient(BaseGraphqlClient):
 if __name__ == "__main__":
     client = SessionsClient()
 
-    print(client.get_instrument_sessions(instrument="i15-1", state="IN_PROGRESS"))
+    print(client.get_instrument_sessions(instrument="i11", state="IN_PROGRESS"))

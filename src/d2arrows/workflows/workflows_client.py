@@ -33,7 +33,9 @@ from typing import Any
 from d2arrows.core.graphql import BaseGraphqlClient
 from d2arrows.utils import split_instrument_session
 
-WORKFLOWS_ENDPOINT = "https://workflows.diamond.ac.uk/graphql"
+WORKFLOWS_BASE_URL = "https://workflows.diamond.ac.uk"
+
+WORKFLOWS_ENDPOINT = f"{WORKFLOWS_BASE_URL}/graphql"
 
 
 class WorkflowFailedError(Exception):

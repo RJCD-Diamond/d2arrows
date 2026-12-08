@@ -14,6 +14,7 @@ from tiled.client.composite import CompositeClient
 from tiled.client.container import Container
 from tiled.queries import Eq  # Comparison
 
+from d2arrows.sessions.sessions_client import SessionsClient
 from d2arrows.utils import split_instrument_session
 
 TILED_PROD_URL = "https://tiled.diamond.ac.uk"
@@ -221,9 +222,28 @@ class TiledClient:
         self.client: Container = from_uri(
             uri=url, include_data_sources=include_data_sources
         )
-        self.client = self.client[
-            f"/{self.beamline}/{proposal_code}{proposal_number}/{self.instrument_session}"
-        ]
+
+        try:
+            sessions = SessionsClient()
+            in_progress_sessions = sessions.get_instrument_sessions(
+                self.beamline, "IN_PROGRESS"
+            )
+            completed_sessions = sessions.get_instrument_sessions(
+                self.beamline, "COMPLETED"
+            )
+
+            all_sessions = in_progress_sessions + completed_sessions
+
+            if self.instrument_session not in all_sessions:
+                raise KeyError(f"Must be a valid instrument session: {all_sessions}")
+
+            self.client = self.client[
+                f"/{self.beamline}/{proposal_code}{proposal_number}/{self.instrument_session}"
+            ]
+
+        except Exception as e:
+            raise KeyError(f"{e}: no data associated with this session in tiled") from e
+
         self.oldest_valid_time = time.time() - TILED_STALE_TIME
 
     def get_last_finished_scan(
@@ -431,7 +451,14 @@ def iterate_frames(
 if __name__ == "__main__":
     from d2arrows.core.data_models import ImageData
 
-    tiled_client = TiledClient(beamline="i15-1", instrument_session="cm44163-4")
+    tiled_client = TiledClient(beamline="i11", instrument_session="cm44155-5")
+
+    print(list(tiled_client.client))
+
+    for run_id in set(tiled_client.client):
+        print(tiled_client.client[run_id])
+
+    quit()
 
     uid, run = tiled_client.get_run_container(scan_number=100260)
 
