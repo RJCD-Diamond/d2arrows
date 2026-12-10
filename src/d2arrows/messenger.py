@@ -55,7 +55,7 @@ class Messenger:
         self,
         beamline: str | None = None,
         host: str | None = None,
-        broker: str | None = DEFAULT_BROKER,
+        broker: str = DEFAULT_BROKER,
         port: int = 61613,
         username: str | None = None,
         password: str | None = None,
@@ -64,39 +64,37 @@ class Messenger:
         auto_subscribe: bool = True,
         **kwargs,
     ):
+        if beamline is not None and not beamline.startswith("i"):
+            raise ValueError(f"beamline {beamline!r} must start with i, eg i15-1, i11")
+
+        if host is None:
+            if beamline is None:
+                raise ValueError("Either host or beamline must be provided")
+            host = f"{beamline}-{broker}-daq.diamond.ac.uk"
+
+        if destinations is None:
+            dest_list = DEFAULT_DESTINATIONS
+        elif isinstance(destinations, (str, Path)):
+            dest_list = [destinations]
+        else:
+            dest_list = destinations
+        self.destinations = [str(d) for d in dest_list]
+
         self.beamline = beamline
         self.host = host
         self.port = port
         self.broker = broker
-        self.port = port
 
         self.username = username
         self.password = password
         self.auto_connect = auto_connect
         self.auto_subscribe = auto_subscribe
-        self.destinations = destinations
 
         # /topic/public.worker.event blueapi
         # defined here https://github.com/DiamondLightSource/blueapi/blob/77129d132d5481b9d6adad3fe15c02d581aff9f7/docs/reference/asyncapi.yaml#L4
 
         # "/topic/gda.messages.scan"  # nexus file converter
         # defined here: https://gitlab.diamond.ac.uk/daq/d2acq/services/nexus-file-converter/-/blob/master/src/main/resources/application.yaml
-
-        if (beamline is not None) and (not beamline.startswith("i")):
-            print(f"{beamline} must start with i, eg i15-1, or i11")
-
-        if not self.destinations:
-            print(f"No destination specified, defaulting to {DEFAULT_DESTINATIONS}")
-            self.destinations = DEFAULT_DESTINATIONS
-
-        if self.host and self.port:
-            print("Both host and port specified, using host and port")
-        elif self.beamline and not self.host:
-            self.broker = DEFAULT_BROKER
-            print("Host not specified, constructing from beamline name")
-            self.host = f"{self.beamline}-{self.broker}-daq.diamond.ac.uk"
-        else:
-            raise ValueError("Either host or beamline must be provided")
 
         self.messages = deque()
         self.scan_listener = ScanListener()
@@ -139,11 +137,8 @@ class Messenger:
         self.conn.disconnect()
 
     def subscribe(self):
-        if isinstance(self.destinations, list):
-            for i, dest in enumerate(self.destinations):
-                self.conn.subscribe(destination=dest, id=i + 1, ack="auto")
-        else:
-            self.conn.subscribe(destination=self.destinations, id=1, ack="auto")
+        for i, dest in enumerate(self.destinations, start=1):
+            self.conn.subscribe(destination=dest, id=i, ack="auto")
 
     def send_file(self, path: str):
         """Use this when you want dawn to open and plot a file"""

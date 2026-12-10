@@ -27,15 +27,50 @@ Usage:
     )
 """
 
+import base64
 import time
 from typing import Any
 
+# import matplotlib.pyplot as plt
+import requests
+from pydantic import BaseModel, Field
+
+from d2arrows.core.data_models import ALLOWED_TYPES, ImageData
 from d2arrows.core.graphql import BaseGraphqlClient
 from d2arrows.utils import split_instrument_session
 
 WORKFLOWS_BASE_URL = "https://workflows.diamond.ac.uk"
-
 WORKFLOWS_ENDPOINT = f"{WORKFLOWS_BASE_URL}/graphql"
+
+
+# NOTE: Artefacts is spelled with an E in British English!
+class WorkflowArtefact(BaseModel):
+    task: str  # name of the task that produced the artefact
+    name: str  # file name
+    url: str  # download URL
+    mime_type: str = Field(alias="mimeType")
+
+
+class WorkflowInfo(BaseModel):
+    name: str
+    instrument_session: str  # also called namespace in workflows syntax
+    uid: str
+    suceeded: bool | None = None
+    parameters: dict[str, Any] | None = None
+
+    @property
+    def workflow_url(self) -> str:
+
+        return f"{WORKFLOWS_BASE_URL}/workflows/{self.instrument_session}/{self.instrument_session}:{self.name}:{self.uid}"  # noqa
+
+    def get_artefacts(self) -> list[WorkflowArtefact]:
+        """Return this workflow's artefacts, fetched with the given client."""
+
+        client = WorkflowsClient(instrument_session=self.instrument_session)
+
+        return client.get_workflow_artefacts(
+            self.name, instrument_session=self.instrument_session
+        )
 
 
 class WorkflowFailedError(Exception):
@@ -46,7 +81,7 @@ class WorkflowsClient(BaseGraphqlClient):
     def __init__(
         self,
         instrument_session: str,
-        science_group: str = "CRYSTALLOGRAPHY",
+        default_science_group: str = "CRYSTALLOGRAPHY",
         url: str | None = None,
         timeout: int = 30,
     ):
@@ -57,7 +92,7 @@ class WorkflowsClient(BaseGraphqlClient):
             timeout: Request timeout in seconds.
         """
 
-        self.science_group = science_group.upper()
+        self.default_science_group = default_science_group.upper()
 
         self.url = url or WORKFLOWS_ENDPOINT
         self.timeout = timeout
@@ -106,7 +141,7 @@ class WorkflowsClient(BaseGraphqlClient):
 
     def get_science_group(self, science_group: str | None) -> str:
 
-        return science_group or self.science_group
+        return science_group or self.default_science_group
 
     def get_workflow_templates(
         self,
@@ -142,14 +177,20 @@ class WorkflowsClient(BaseGraphqlClient):
         limit: int = 10,
         creator: str | None = None,
         template: str | None = None,
-    ) -> list[dict]:
-        """Return workflow nodes for a given visit, with optional filters."""
+        include_parameters: bool = False,
+    ) -> list[WorkflowInfo]:
+        """Return workflows for a given visit, with optional filters.
+
+        If include_parameters is True, each WorkflowInfo also has its parameters.
+        """
 
         proposal_code, proposal_number, visit_number = self.get_proposal_codes(
             instrument_session
         )
 
-        query = """
+        parameters_field = "parameters" if include_parameters else ""
+
+        query = f"""
         query Workflows(
             $proposalCode: String!
             $proposalNumber: Int!
@@ -158,26 +199,28 @@ class WorkflowsClient(BaseGraphqlClient):
             $creator: String
             $template: String
             $succeeded: Boolean
-        ) {
+        ) {{
             workflows(
-                visit: {
+                visit: {{
                     proposalCode: $proposalCode
                     proposalNumber: $proposalNumber
                     number: $visitNumber
-                }
+                }}
                 limit: $limit
-                filter: {
+                filter: {{
                     creator: $creator
                     template: $template
-                    workflowStatusFilter: {succeeded: $succeeded}
-                }
-            ) {
-                nodes {
+                    workflowStatusFilter: {{succeeded: $succeeded}}
+                }}
+            ) {{
+                nodes {{
+                    id
                     name
-                    status { __typename }
-                }
-            }
-        }
+                    status {{ __typename }}
+                    {parameters_field}
+                }}
+            }}
+        }}
         """
         variables: dict[str, Any] = {
             "proposalCode": proposal_code,
@@ -189,7 +232,26 @@ class WorkflowsClient(BaseGraphqlClient):
             "succeeded": succeeded,
         }
         data = self.execute_query(query, variables)
-        return data["workflows"]["nodes"]
+
+        session = instrument_session or self.instrument_session
+        workflows = []
+        for node in data["workflows"]["nodes"]:
+            status = node.get("status")
+            workflows.append(
+                WorkflowInfo(
+                    name=node["name"],
+                    instrument_session=session,
+                    # id is "<instrument_session>:<name>:<uid>"
+                    uid=node["id"].rsplit(":", 1)[-1],
+                    suceeded=(
+                        status["__typename"] == "WorkflowSucceededStatus"
+                        if status
+                        else None
+                    ),
+                    parameters=node.get("parameters"),
+                )
+            )
+        return workflows
 
     def create_trigger_for_visit(
         self, trigger_template: str, instrument_session: str | None = None
@@ -427,6 +489,38 @@ class WorkflowsClient(BaseGraphqlClient):
         data = self.execute_query(query, variables)
         return data["workflow"]["status"]
 
+    def get_workflow_artefacts(
+        self, name: str, instrument_session: str | None = None
+    ) -> list[WorkflowArtefact]:
+        """Return artefacts produced by a workflow's tasks.
+
+        A pending workflow has no tasks, so returns an empty list.
+        """
+
+        # "artifacts" is the API's field name (US spelling), not ours
+        tasks_fragment = "tasks { name artifacts { name url mimeType } }"
+        query = f"""
+        query WorkflowArtefacts($visit: VisitInput!, $name: String!) {{
+            workflow(visit: $visit, name: $name) {{
+                status {{
+                    ... on WorkflowRunningStatus {{ {tasks_fragment} }}
+                    ... on WorkflowSucceededStatus {{ {tasks_fragment} }}
+                    ... on WorkflowFailedStatus {{ {tasks_fragment} }}
+                    ... on WorkflowErroredStatus {{ {tasks_fragment} }}
+                }}
+            }}
+        }}
+        """
+        variables = {"visit": self.get_visit_input(instrument_session), "name": name}
+        data = self.execute_query(query, variables)
+
+        status = data["workflow"]["status"] or {}
+        return [
+            WorkflowArtefact(task=task["name"], **artefact)
+            for task in status.get("tasks", [])
+            for artefact in task["artifacts"]
+        ]
+
     def wait_for_workflow(
         self,
         name: str,
@@ -465,11 +559,11 @@ class WorkflowsClient(BaseGraphqlClient):
 def batch_process(
     instrument_session: str,
     filenumber_range: tuple[int, int],
-    science_group: str = "CRYSTALLOGRAPHY",
+    default_science_group: str = "CRYSTALLOGRAPHY",
 ) -> None:
     """Batch process a range of filenumbers using the workflows client."""
 
-    client = WorkflowsClient("cm44163-4", science_group=science_group)
+    client = WorkflowsClient("cm44163-4", default_science_group=default_science_group)
 
     for filenumber in range(*filenumber_range):
         print(filenumber)
@@ -536,7 +630,16 @@ def benchmark_workflows(
 
 
 if __name__ == "__main__":
-    client = WorkflowsClient("cm44163-5", science_group="CRYSTALLOGRAPHY")
+    workflow = WorkflowInfo(
+        name="i15-1-eiger-analysis-event-t7j2s",
+        instrument_session="nr46030-1",
+        uid="cc3a21ca-dbe0-45a4-8c7e-c6c87a485698",
+    )
+
+    print(workflow.workflow_url)
+    print(workflow.get_artefacts())
+
+    client = WorkflowsClient("cm44163-5", default_science_group="CRYSTALLOGRAPHY")
 
     # benchmark_workflows()
 
@@ -557,11 +660,51 @@ if __name__ == "__main__":
 
     # client.disable_trigger(name="i15-1-eiger-reduction-trigger-77w6b")
 
-    client.create_trigger(trigger_template="i11-mythen-trigger")
+    # client.create_trigger(trigger_template="i11-mythen-trigger")
     # print(client.get_triggers())
 
     # client.delete_trigger("i11-fast-trigger-trigger-blrz9")
 
     # client.disable_trigger("i15-1-eiger-reduction-trigger-fnz8r")
 
-    # workflows = client.get_workflows()
+    workflows = client.get_workflows(include_parameters=True)
+
+    # print(workflows[0].get_artefacts(client=client))
+
+    workflow = WorkflowInfo(
+        name="i15-1-eiger-analysis-event-t7j2s",
+        instrument_session="nr46030-1",
+        uid="cc3a21ca-dbe0-45a4-8c7e-c6c87a485698",
+    )
+
+    artefacts = workflow.get_artefacts()
+
+    print(artefacts)
+
+    quit()
+
+    for art in artefacts:
+        if art.mime_type in ALLOWED_TYPES:
+            print(art)
+            # The URL is pre-signed for S3; sending the bearer token too gives a 400
+            response = requests.get(art.url, timeout=client.timeout)
+            response.raise_for_status()
+
+            print(response.content)
+
+            # Hold the artefact in memory as an ImageData payload (no file written)
+            image = ImageData(
+                filename=art.name,
+                content_type=art.mime_type,
+                data=base64.b64encode(response.content).decode("ascii"),
+                caption=f"{art.task}: {art.name}",
+            )
+
+            print(image.model_dump_json())
+
+            # plt.figure()
+            # plt.imshow(image.to_array())
+            # plt.title(image.caption or image.filename)
+            # plt.axis("off")
+
+            # plt.show()

@@ -451,14 +451,14 @@ def iterate_frames(
 if __name__ == "__main__":
     from d2arrows.core.data_models import ImageData
 
-    tiled_client = TiledClient(beamline="i11", instrument_session="cm44155-5")
+    tiled_client = TiledClient(beamline="i15-1", instrument_session="cm44163-4")
 
     print(list(tiled_client.client))
 
-    for run_id in set(tiled_client.client):
-        print(tiled_client.client[run_id])
+    # for run_id in set(tiled_client.client):
+    #     print(tiled_client.client[run_id])
 
-    quit()
+    # quit()
 
     uid, run = tiled_client.get_run_container(scan_number=100260)
 
@@ -469,7 +469,18 @@ if __name__ == "__main__":
 
         image = ImageData.from_array(frame)
 
-        image.to_file(f"{Path(__file__).parent / 'file.jpg'}")
+        arr = image.to_array()  # or the raw frame
+
+        fig, ax = plt.subplots()
+        cs = ax.contourf(arr, levels=20, cmap="viridis")
+        ax.invert_yaxis()  # match imshow's orientation
+        ax.set_aspect("equal")
+        fig.colorbar(cs, ax=ax)
+        plt.show()
+
+        print(image)
+
+        # image.to_file(f"{Path(__file__).parent / 'file.jpg'}")
 
     quit()
 
