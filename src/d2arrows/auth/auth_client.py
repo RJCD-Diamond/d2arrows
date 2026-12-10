@@ -3,6 +3,7 @@ import datetime
 import hashlib
 import json
 import os
+import time
 import urllib.parse
 import warnings
 import webbrowser
@@ -13,11 +14,15 @@ from typing import Any
 import requests
 
 PROD_IDENTITY = "identity"
-PROD_CLIENT_ID = "workflows-cli"
+# workflows-cli is a public Keycloak client that only allows the device flow
+# (it rejects localhost redirect URIs, so the PKCE browser flow can't be used)
 # PROD_CLIENT_ID = "workflows-cli"
+PROD_CLIENT_ID = "workflows-cli"
 
 DEV_CLIENT_ID = "workflows-ui-dev"
 DEV_IDENTITY = "identity-dev"
+
+DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 
 
 def _b64url_decode(data: str) -> str:
@@ -139,9 +144,12 @@ class TokenClient:
 
         ident = DEV_IDENTITY if dev else PROD_IDENTITY
         self.client_id = DEV_CLIENT_ID if dev else PROD_CLIENT_ID
+        # how a user logs in interactively: prod's client only allows device flow
+        self.login_flow = "pkce" if dev else "device"
         self.base = f"https://{ident}.diamond.ac.uk/realms/dls/protocol/openid-connect"
         self.token_url = f"{self.base}/token"
         self.authorize_url = f"{self.base}/auth"
+        self.device_url = f"{self.base}/auth/device"
 
     # ------------------------------------------------------------------
     # Public API
@@ -189,21 +197,26 @@ class TokenClient:
             Ignore a valid cached token and fetch a new one.
         """
         token_data: dict | None = None
+        cached_token = self._load_cached_token() if use_cache else None
 
         # 1. Try the cache
-        if use_cache and not force_refresh:
-            cached_token = self._load_cached_token()
-            if cached_token is not None and self._is_token_valid(cached_token):
-                # print("Using cached token.")
+        if cached_token is not None and not force_refresh:
+            if self._is_token_valid(cached_token):
                 token_data = cached_token
 
-        # 2. Fetch a fresh token
+        # 2. Swap the cached refresh token for a new access token (no login)
+        if token_data is None and cached_token is not None:
+            token_data = self._refresh(cached_token)
+
+        # 3. Fetch a fresh token
         if token_data is None:
             if client_id and client_secret:
                 print("Fetching token via client credentials...")
                 token_data = self._fetch_token_client_credentials(
                     client_id, client_secret
                 )
+            elif self.login_flow == "device":
+                token_data = self._fetch_token_device()
             else:
                 token_data = self._fetch_token_pkce()
 
@@ -237,7 +250,9 @@ class TokenClient:
 
     @property
     def _cache_key(self) -> str:
-        return "dev" if self.dev else "prod"
+        # include the client so tokens cached for another client are ignored
+        env = "dev" if self.dev else "prod"
+        return f"{env}:{self.client_id}"
 
     @property
     def _redirect_uri(self) -> str:
@@ -373,6 +388,75 @@ class TokenClient:
         print(f"Waiting for authorisation callback on port {self.port}...")
         auth_code = self._wait_for_auth_code()
         return self._exchange_code_for_token(auth_code, code_verifier)
+
+    def _refresh(self, token_data: dict) -> dict | None:
+        """Use a cached refresh token to get a new token, or None if it fails."""
+        refresh_token = token_data.get("refresh_token")
+        if not refresh_token:
+            return None
+        response = requests.post(
+            self.token_url,
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": self.client_id,
+            },
+        )
+        if not response.ok:
+            # refresh token expired or revoked - the caller falls back to login
+            return None
+        return response.json()
+
+    def _fetch_token_device(self) -> dict:
+        """
+        OAuth device flow: show a login link, then poll until the user has
+        approved it. Works the same with or without a local browser.
+        """
+        response = requests.post(
+            self.device_url,
+            data={"client_id": self.client_id, "scope": self._SCOPE},
+        )
+        response.raise_for_status()
+        device = response.json()
+
+        login_url = (
+            device.get("verification_uri_complete") or device["verification_uri"]
+        )
+        if _browser_available():
+            print("Opening browser for user login...")
+            webbrowser.open(login_url)
+        print(
+            "To authenticate, open:\n"
+            f"\n    {login_url}\n\n"
+            f"and check the code shown is {device['user_code']}"
+        )
+
+        interval = device.get("interval", 5)
+        deadline = time.monotonic() + device.get("expires_in", 600)
+        while time.monotonic() < deadline:
+            time.sleep(interval)
+            response = requests.post(
+                self.token_url,
+                data={
+                    "grant_type": DEVICE_CODE_GRANT,
+                    "device_code": device["device_code"],
+                    "client_id": self.client_id,
+                },
+            )
+            if response.ok:
+                print("Authenticated.")
+                return response.json()
+
+            error = response.json().get("error")
+            if error == "authorization_pending":
+                continue
+            if error == "slow_down":
+                interval += 5
+                continue
+            # access_denied, expired_token, ...
+            response.raise_for_status()
+
+        raise TimeoutError("Login link expired before it was approved; try again")
 
     def _fetch_token_client_credentials(
         self, client_id: str, client_secret: str
