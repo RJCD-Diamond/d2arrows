@@ -29,7 +29,7 @@ Usage:
 
 import base64
 import time
-from typing import Any
+from typing import Any, Literal
 
 # import matplotlib.pyplot as plt
 import requests
@@ -41,6 +41,19 @@ from d2arrows.utils import split_instrument_session
 
 WORKFLOWS_BASE_URL = "https://workflows.diamond.ac.uk"
 WORKFLOWS_ENDPOINT = f"{WORKFLOWS_BASE_URL}/graphql"
+
+
+SCIENCE_GROUPS = Literal[
+    "MX",
+    "EXAMPLES",
+    "MAGNETIC_MATERIALS",
+    "CONDENSED_MATTER",
+    "IMAGING",
+    "BIO_CRYO_IMAGING",
+    "SURFACES",
+    "CRYSTALLOGRAPHY",
+    "SPECTROSCOPY",
+]
 
 
 # NOTE: Artefacts is spelled with an E in British English!
@@ -81,7 +94,7 @@ class WorkflowsClient(BaseGraphqlClient):
     def __init__(
         self,
         instrument_session: str,
-        default_science_group: str = "CRYSTALLOGRAPHY",
+        default_science_group: SCIENCE_GROUPS = "CRYSTALLOGRAPHY",
         url: str | None = None,
         timeout: int = 30,
     ):
@@ -559,7 +572,7 @@ class WorkflowsClient(BaseGraphqlClient):
 def batch_process(
     instrument_session: str,
     filenumber_range: tuple[int, int],
-    default_science_group: str = "CRYSTALLOGRAPHY",
+    default_science_group: SCIENCE_GROUPS = "CRYSTALLOGRAPHY",
 ) -> None:
     """Batch process a range of filenumbers using the workflows client."""
 

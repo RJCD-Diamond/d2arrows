@@ -13,7 +13,7 @@ from typing import Any
 import requests
 
 PROD_IDENTITY = "identity"
-PROD_CLIENT_ID = "workflows-dashboard"
+PROD_CLIENT_ID = "workflows-cli"
 # PROD_CLIENT_ID = "workflows-cli"
 
 DEV_CLIENT_ID = "workflows-ui-dev"
